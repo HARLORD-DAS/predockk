@@ -11,8 +11,11 @@ from app.services.binding_site_service import (
 )
 from app.services.docking_service import (
     analyze_pose_interactions,
+    compare_interaction_patterns,
     compute_pose_rmsd,
     extract_cocrystallized_ligand_pdb,
+    pose_pdbqt_to_pdb,
+    prepare_cocrystallized_ligand_for_redocking,
     run_autodock_vina,
 )
 from app.services.ligand_service import validate_and_prepare_ligand
@@ -437,8 +440,7 @@ class PreDockOrchestrator:
             if docking_result_id:
                 dres = self.admin.table("docking_results").select("*").eq("id", docking_result_id).single().execute().data
                 pose_pdbqt = download_private_bytes(self.admin, dres["pose_storage_path"], user_id).decode("utf-8")
-                from app.services.docking_service import _pose_pdbqt_to_pdb
-                pose_pdb_text = _pose_pdbqt_to_pdb(pose_pdbqt)
+                pose_pdb_text = pose_pdbqt_to_pdb(pose_pdbqt)
                 inter_rows = (
                     self.admin.table("interaction_results")
                     .select("*")
@@ -649,6 +651,139 @@ class PreDockOrchestrator:
                 project_id=project_id,
                 agent_name="Validation and Reporting Agent",
                 task=f"Generate research report '{report_title}'",
+                status_value="failed",
+                error_message=str(exc),
+                execution_id=exec_id,
+            )
+            raise
+
+    def run_batch_docking_workflow(
+        self,
+        user_id: str,
+        project_id: str,
+        job_ids: list[str],
+    ) -> None:
+        exec_id = log_agent_execution(
+            self.admin,
+            project_id=project_id,
+            agent_name="Master Orchestrator Agent",
+            task=f"Coordinate batch molecular docking ({len(job_ids)} ligands)",
+            status_value="running",
+            input_metadata={"job_ids": job_ids},
+        )
+        completed = 0
+        failed = 0
+        for jid in job_ids:
+            self.run_docking_and_interaction_pipeline(user_id, jid)
+            row = self.admin.table("docking_jobs").select("execution_status").eq("id", jid).single().execute().data
+            if row["execution_status"] == "completed":
+                completed += 1
+            else:
+                failed += 1
+        log_agent_execution(
+            self.admin,
+            project_id=project_id,
+            agent_name="Master Orchestrator Agent",
+            task=f"Coordinate batch molecular docking ({len(job_ids)} ligands)",
+            status_value="completed" if failed == 0 else "completed_with_errors",
+            output_metadata={"completed": completed, "failed": failed},
+            execution_id=exec_id,
+        )
+
+    def run_redocking_validation(
+        self,
+        user_id: str,
+        project_id: str,
+        protein_id: str,
+        binding_site_id: str,
+        resname: str,
+        exhaustiveness: int = 8,
+        num_modes: int = 9,
+        random_seed: int = 42,
+    ) -> dict[str, Any]:
+        exec_id = log_agent_execution(
+            self.admin,
+            project_id=project_id,
+            agent_name="Validation and Reporting Agent",
+            task=f"Co-crystallised ligand redocking validation ({resname})",
+            status_value="running",
+            input_metadata={"protein_id": protein_id, "resname": resname},
+        )
+        try:
+            prot = self.admin.table("protein_records").select("*").eq("id", protein_id).eq("user_id", user_id).single().execute().data
+            site = self.admin.table("binding_sites").select("*").eq("id", binding_site_id).single().execute().data
+            if site["confirmation_status"] != "confirmed":
+                raise ValueError("Confirm binding site before running redocking validation")
+            if not prot.get("prepared_receptor_path"):
+                raise ValueError("Prepared receptor PDBQT is missing")
+
+            orig_bytes = download_private_bytes(self.admin, prot["storage_path"], user_id)
+            crystal_pdb = extract_cocrystallized_ligand_pdb(
+                orig_bytes,
+                prot["structure_format"],
+                resname=resname,
+                chain_id=prot.get("selected_chain"),
+            ) or extract_cocrystallized_ligand_pdb(
+                orig_bytes,
+                prot["structure_format"],
+                resname=resname,
+                chain_id=None,
+            )
+            if not crystal_pdb:
+                raise ValueError(f"Co-crystallised ligand '{resname}' not found in uploaded structure")
+
+            prepared = prepare_cocrystallized_ligand_for_redocking(crystal_pdb, resname)
+            receptor_pdbqt = download_private_bytes(self.admin, prot["prepared_receptor_path"], user_id).decode("utf-8")
+            vina_out = run_autodock_vina(
+                vina_bin_path=self.settings.vina_bin_path,
+                receptor_pdbqt=receptor_pdbqt,
+                ligand_pdbqt=prepared.pdbqt_text,
+                center_x=float(site["center_x"]),
+                center_y=float(site["center_y"]),
+                center_z=float(site["center_z"]),
+                size_x=float(site["size_x"]),
+                size_y=float(site["size_y"]),
+                size_z=float(site["size_z"]),
+                exhaustiveness=exhaustiveness,
+                num_modes=num_modes,
+                seed=random_seed,
+            )
+            best_pose = vina_out.poses[0]
+            rmsd_info = compute_pose_rmsd(crystal_pdb, best_pose.pose_pdb or "")
+
+            rec_pdb = (
+                download_private_bytes(self.admin, prot["processed_storage_path"], user_id).decode("utf-8")
+                if prot.get("processed_storage_path")
+                else orig_bytes.decode("utf-8", errors="replace")
+            )
+            native_inter = analyze_pose_interactions(rec_pdb, "pdb", prepared.pdbqt_text, prot.get("selected_chain"))
+            redock_inter = analyze_pose_interactions(rec_pdb, "pdb", best_pose.pose_pdbqt, prot.get("selected_chain"))
+            pattern_cmp = compare_interaction_patterns(native_inter, redock_inter)
+
+            summary = {
+                "resname": resname,
+                "best_docking_score": best_pose.docking_score,
+                "rmsd": rmsd_info,
+                "interaction_comparison": pattern_cmp,
+                "software_version": vina_out.software_version,
+                "random_seed": random_seed,
+            }
+            log_agent_execution(
+                self.admin,
+                project_id=project_id,
+                agent_name="Validation and Reporting Agent",
+                task=f"Co-crystallised ligand redocking validation ({resname})",
+                status_value="completed",
+                output_metadata=summary,
+                execution_id=exec_id,
+            )
+            return summary
+        except Exception as exc:
+            log_agent_execution(
+                self.admin,
+                project_id=project_id,
+                agent_name="Validation and Reporting Agent",
+                task=f"Co-crystallised ligand redocking validation ({resname})",
                 status_value="failed",
                 error_message=str(exc),
                 execution_id=exec_id,

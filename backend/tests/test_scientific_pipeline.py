@@ -9,11 +9,19 @@ from mcp.client.stdio import stdio_client
 from app.config import get_settings
 from app.main import app
 from app.services.binding_site_service import identify_binding_sites, verify_search_box_covers_pocket
-from app.services.docking_service import analyze_pose_interactions, run_autodock_vina
-from app.services.ligand_service import validate_and_prepare_ligand
+from app.services.docking_service import (
+    analyze_pose_interactions,
+    compare_interaction_patterns,
+    compute_pose_rmsd,
+    extract_cocrystallized_ligand_pdb,
+    prepare_cocrystallized_ligand_for_redocking,
+    run_autodock_vina,
+)
+from app.services.ligand_service import render_smiles_svg, validate_and_prepare_ligand
 from app.services.protein_service import analyze_protein_structure, validate_protein_upload
 from app.services.report_service import generate_research_report_pdf
 from app.supabase_client import sanitize_filename, validate_storage_path
+from app.utils.retry import retry_sync
 
 SAMPLE_PDB = Path(r"C:\Users\KARTHIK\.gemini\antigravity\scratch\pymol-mcp\1RQF.pdb")
 
@@ -152,3 +160,53 @@ def test_pymol_mcp_tool_discovery():
 
     tool_names = asyncio.run(_discover())
     assert "parse_and_execute" in tool_names
+
+
+def test_rdkit_2d_svg_and_retry_helper():
+    svg = render_smiles_svg("CC(=O)Oc1ccccc1C(=O)O")
+    assert "<svg" in svg and "</svg>" in svg
+
+    attempts = {"n": 0}
+
+    def flaky():
+        attempts["n"] += 1
+        if attempts["n"] < 2:
+            raise RuntimeError("transient")
+        return "ok"
+
+    assert retry_sync(flaky, attempts=3, base_delay_sec=0.01) == "ok"
+
+
+def test_cocrystal_extraction_redocking_rmsd_and_router_registration():
+    raw_bytes = SAMPLE_PDB.read_bytes()
+    crystal_pdb = extract_cocrystallized_ligand_pdb(raw_bytes, "pdb", resname="UNL")
+    assert crystal_pdb is not None and "HETATM" in crystal_pdb
+
+    prepared = prepare_cocrystallized_ligand_for_redocking(crystal_pdb, "UNL")
+    assert prepared.pdbqt_text and "ROOT" in prepared.pdbqt_text
+
+    self_rmsd = compute_pose_rmsd(crystal_pdb, crystal_pdb)
+    assert self_rmsd is not None and self_rmsd["rmsd_angstrom"] == 0.0
+
+    # Verify interaction comparison
+    dummy_inter = {"interacting_residues": [{"residue": "A:HIS57"}, {"residue": "A:SER195"}]}
+    cmp = compare_interaction_patterns(dummy_inter, dummy_inter)
+    assert cmp["residue_jaccard_similarity"] == 1.0
+
+    # Verify modular API routes are registered in OpenAPI schema
+    route_paths = set(app.openapi()["paths"].keys())
+    for expected in [
+        "/api/health",
+        "/api/projects",
+        "/api/projects/{project_id}/proteins/upload",
+        "/api/proteins/{protein_id}/revalidate",
+        "/api/proteins/{protein_id}/structure",
+        "/api/ligands/preview-svg",
+        "/api/projects/{project_id}/docking-jobs/batch",
+        "/api/projects/{project_id}/docking-jobs/redock",
+        "/api/docking-results/{result_id}/pose",
+        "/api/projects/{project_id}/visualise",
+        "/api/projects/{project_id}/literature/search",
+        "/api/projects/{project_id}/reports",
+    ]:
+        assert expected in route_paths

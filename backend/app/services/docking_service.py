@@ -8,10 +8,11 @@ from typing import Any, Optional
 
 import numpy as np
 from Bio.PDB import MMCIFParser, PDBParser
-from meeko import PDBQTMolecule, RDKitMolCreate
+from meeko import MoleculePreparation, PDBQTMolecule, PDBQTWriterLegacy, RDKitMolCreate
 from rdkit import Chem
 from rdkit.Chem import rdMolAlign
 
+from app.services.ligand_service import PreparedLigandResult, compute_rdkit_descriptors
 from app.services.protein_service import COFACTOR_RESNAMES, METAL_ION_RESNAMES, WATER_RESNAMES
 
 VINA_RESULT_RE = re.compile(
@@ -71,7 +72,7 @@ def split_vina_poses(output_pdbqt: str) -> list[DockingPoseOutput]:
                 rmsd_lb=lb,
                 rmsd_ub=ub,
                 pose_pdbqt=output_pdbqt,
-                pose_pdb=_pose_pdbqt_to_pdb(output_pdbqt),
+                pose_pdb=pose_pdbqt_to_pdb(output_pdbqt),
             )
         )
         return poses
@@ -88,7 +89,7 @@ def split_vina_poses(output_pdbqt: str) -> list[DockingPoseOutput]:
                 rmsd_lb=lb,
                 rmsd_ub=ub,
                 pose_pdbqt=block + "\n",
-                pose_pdb=_pose_pdbqt_to_pdb(block + "\n"),
+                pose_pdb=pose_pdbqt_to_pdb(block + "\n"),
             )
         )
     if not poses:
@@ -96,7 +97,7 @@ def split_vina_poses(output_pdbqt: str) -> list[DockingPoseOutput]:
     return poses
 
 
-def _pose_pdbqt_to_pdb(pose_pdbqt: str) -> Optional[str]:
+def pose_pdbqt_to_pdb(pose_pdbqt: str) -> Optional[str]:
     try:
         pmol = PDBQTMolecule(pose_pdbqt, skip_typing=True)
         rdmols = RDKitMolCreate.from_pdbqt_mol(pmol)
@@ -435,3 +436,53 @@ def compute_pose_rmsd(reference_pdb: str, docked_pose_pdb: str) -> Optional[dict
         }
     except Exception as exc:
         return {"rmsd_angstrom": None, "note": f"RMSD calculation failed: {exc}"}
+
+
+def prepare_cocrystallized_ligand_for_redocking(crystal_pdb: str, resname: str) -> PreparedLigandResult:
+    """Prepare an extracted co-crystallised ligand from the uploaded receptor for redocking."""
+    mol = Chem.MolFromPDBBlock(crystal_pdb, sanitize=True, removeHs=False)
+    if mol is None:
+        mol = Chem.MolFromPDBBlock(crystal_pdb, sanitize=False, removeHs=False)
+        if mol is None:
+            raise ValueError(f"Could not parse co-crystallised ligand '{resname}' with RDKit")
+        Chem.SanitizeMol(mol, sanitizeOps=Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES)
+
+    mol_h = Chem.AddHs(mol, addCoords=True)
+    prep = MoleculePreparation()
+    molsetups = prep.prepare(mol_h)
+    if not molsetups:
+        raise ValueError(f"Meeko failed to prepare co-crystallised ligand '{resname}'")
+    pdbqt_str, is_ok, err_msg = PDBQTWriterLegacy.write_string(molsetups[0])
+    if not is_ok or not pdbqt_str:
+        raise ValueError(f"Meeko PDBQT export failed for '{resname}': {err_msg}")
+
+    mol_clean = Chem.RemoveHs(mol_h, sanitize=False)
+    Chem.SanitizeMol(mol_clean)
+    descriptors = compute_rdkit_descriptors(mol_clean)
+    return PreparedLigandResult(
+        ligand_name=resname.strip().upper(),
+        canonical_smiles=Chem.MolToSmiles(mol_clean, isomericSmiles=True),
+        molecular_formula=descriptors["molecular_formula"],
+        molecular_weight=descriptors["molecular_weight"],
+        descriptors=descriptors,
+        sdf_text=Chem.MolToMolBlock(mol_h),
+        pdbqt_text=pdbqt_str,
+        validation_status="validated_cocrystal_redock",
+    )
+
+
+def compare_interaction_patterns(
+    native_interactions: dict[str, Any],
+    redocked_interactions: dict[str, Any],
+) -> dict[str, Any]:
+    native_res = {r["residue"] for r in native_interactions.get("interacting_residues", [])}
+    redock_res = {r["residue"] for r in redocked_interactions.get("interacting_residues", [])}
+    shared = sorted(native_res & redock_res)
+    union = native_res | redock_res
+    jaccard = round(len(shared) / len(union), 3) if union else 0.0
+    return {
+        "native_residue_count": len(native_res),
+        "redocked_residue_count": len(redock_res),
+        "shared_residues": shared,
+        "residue_jaccard_similarity": jaccard,
+    }

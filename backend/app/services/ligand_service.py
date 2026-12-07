@@ -2,10 +2,13 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import httpx
-from meeko import MoleculePreparation, PDBQTWriterLegacy
 import rdkit
+from meeko import MoleculePreparation, PDBQTWriterLegacy
 from rdkit import Chem
 from rdkit.Chem import AllChem, Crippen, Descriptors, Lipinski, QED, rdMolDescriptors
+from rdkit.Chem.Draw import rdMolDraw2D
+
+from app.utils.retry import retry_async
 
 ALLOWED_LIGAND_EXTENSIONS = {".sdf", ".mol", ".smi", ".smiles"}
 
@@ -142,70 +145,95 @@ def validate_and_prepare_ligand(
     )
 
 
+def render_smiles_svg(smiles: str, width: int = 280, height: int = 190) -> str:
+    mol = Chem.MolFromSmiles(smiles.strip())
+    if mol is None:
+        raise ValueError("Invalid SMILES string for SVG rendering")
+    AllChem.Compute2DCoords(mol)
+    drawer = rdMolDraw2D.MolDraw2DSVG(width, height)
+    opts = drawer.drawOptions()
+    opts.clearBackground = False
+    drawer.DrawMolecule(mol)
+    drawer.FinishDrawing()
+    return drawer.GetDrawingText()
+
+
 async def search_pubchem_compounds(query: str, limit: int = 8) -> list[dict[str, Any]]:
     q = query.strip()
     if not q:
         return []
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        # Resolve compound CIDs by name
-        resp = await client.get(
-            f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{q}/cids/JSON"
-        )
-        if resp.status_code != 200:
-            return []
-        cids = resp.json().get("IdentifierList", {}).get("CID", [])[:limit]
-        if not cids:
-            return []
-        cid_str = ",".join(str(c) for c in cids)
-        prop_url = (
-            f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/{cid_str}/property/"
-            "IUPACName,Title,MolecularFormula,MolecularWeight,CanonicalSMILES,IsomericSMILES/JSON"
-        )
-        prop_resp = await client.get(prop_url)
-        if prop_resp.status_code != 200:
-            return []
-        props = prop_resp.json().get("PropertyTable", {}).get("Properties", [])
-        results = []
-        for item in props:
-            results.append({
-                "source": "PubChem",
-                "pubchem_id": str(item.get("CID")),
-                "chembl_id": None,
-                "ligand_name": item.get("Title") or item.get("IUPACName") or f"CID_{item.get('CID')}",
-                "smiles": item.get("IsomericSMILES") or item.get("CanonicalSMILES") or "",
-                "molecular_formula": item.get("MolecularFormula"),
-                "molecular_weight": float(item["MolecularWeight"]) if item.get("MolecularWeight") else None,
-            })
-        return results
+
+    async def _fetch() -> list[dict[str, Any]]:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{q}/cids/JSON"
+            )
+            if resp.status_code == 404:
+                return []
+            resp.raise_for_status()
+            cids = resp.json().get("IdentifierList", {}).get("CID", [])[:limit]
+            if not cids:
+                return []
+            cid_str = ",".join(str(c) for c in cids)
+            prop_url = (
+                f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/{cid_str}/property/"
+                "IUPACName,Title,MolecularFormula,MolecularWeight,CanonicalSMILES,IsomericSMILES/JSON"
+            )
+            prop_resp = await client.get(prop_url)
+            prop_resp.raise_for_status()
+            props = prop_resp.json().get("PropertyTable", {}).get("Properties", [])
+            results = []
+            for item in props:
+                results.append({
+                    "source": "PubChem",
+                    "pubchem_id": str(item.get("CID")),
+                    "chembl_id": None,
+                    "ligand_name": item.get("Title") or item.get("IUPACName") or f"CID_{item.get('CID')}",
+                    "smiles": item.get("IsomericSMILES") or item.get("CanonicalSMILES") or "",
+                    "molecular_formula": item.get("MolecularFormula"),
+                    "molecular_weight": float(item["MolecularWeight"]) if item.get("MolecularWeight") else None,
+                })
+            return results
+
+    try:
+        return await retry_async(_fetch, attempts=3, base_delay_sec=0.4)
+    except Exception:
+        return []
 
 
 async def search_chembl_compounds(query: str, limit: int = 8) -> list[dict[str, Any]]:
     q = query.strip()
     if not q:
         return []
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get(
-            "https://www.ebi.ac.uk/chembl/api/data/molecule/search.json",
-            params={"q": q, "limit": limit},
-        )
-        if resp.status_code != 200:
-            return []
-        molecules = resp.json().get("molecules", [])
-        results = []
-        for m in molecules:
-            structs = m.get("molecule_structures") or {}
-            props = m.get("molecule_properties") or {}
-            smiles = structs.get("canonical_smiles")
-            if not smiles:
-                continue
-            mw_raw = props.get("full_mwt") or props.get("mw_freebase")
-            results.append({
-                "source": "ChEMBL",
-                "pubchem_id": None,
-                "chembl_id": m.get("molecule_chembl_id"),
-                "ligand_name": m.get("pref_name") or m.get("molecule_chembl_id"),
-                "smiles": smiles,
-                "molecular_formula": props.get("full_molformula"),
-                "molecular_weight": float(mw_raw) if mw_raw else None,
-            })
-        return results
+
+    async def _fetch() -> list[dict[str, Any]]:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                "https://www.ebi.ac.uk/chembl/api/data/molecule/search.json",
+                params={"q": q, "limit": limit},
+            )
+            resp.raise_for_status()
+            molecules = resp.json().get("molecules", [])
+            results = []
+            for m in molecules:
+                structs = m.get("molecule_structures") or {}
+                props = m.get("molecule_properties") or {}
+                smiles = structs.get("canonical_smiles")
+                if not smiles:
+                    continue
+                mw_raw = props.get("full_mwt") or props.get("mw_freebase")
+                results.append({
+                    "source": "ChEMBL",
+                    "pubchem_id": None,
+                    "chembl_id": m.get("molecule_chembl_id"),
+                    "ligand_name": m.get("pref_name") or m.get("molecule_chembl_id"),
+                    "smiles": smiles,
+                    "molecular_formula": props.get("full_molformula"),
+                    "molecular_weight": float(mw_raw) if mw_raw else None,
+                })
+            return results
+
+    try:
+        return await retry_async(_fetch, attempts=3, base_delay_sec=0.4)
+    except Exception:
+        return []

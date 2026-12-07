@@ -152,6 +152,7 @@ export interface PyMOLVisualisation {
   image_storage_path: string | null
   session_storage_path: string | null
   image_signed_url?: string
+  session_signed_url?: string
   visualisation_metadata: Record<string, unknown>
   created_at: string
 }
