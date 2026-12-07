@@ -1,0 +1,154 @@
+import asyncio
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from app.config import get_settings
+from app.main import app
+from app.services.binding_site_service import identify_binding_sites, verify_search_box_covers_pocket
+from app.services.docking_service import analyze_pose_interactions, run_autodock_vina
+from app.services.ligand_service import validate_and_prepare_ligand
+from app.services.protein_service import analyze_protein_structure, validate_protein_upload
+from app.services.report_service import generate_research_report_pdf
+from app.supabase_client import sanitize_filename, validate_storage_path
+
+SAMPLE_PDB = Path(r"C:\Users\KARTHIK\.gemini\antigravity\scratch\pymol-mcp\1RQF.pdb")
+
+
+def test_filename_and_path_traversal_guards():
+    assert sanitize_filename("../../etc/passwd.pdb") == "passwd.pdb"
+    assert sanitize_filename("my protein (1).pdb") == "my_protein__1_.pdb"
+    assert validate_storage_path("user-1/proj-1/prot-1/a.pdb", "user-1") == "user-1/proj-1/prot-1/a.pdb"
+    with pytest.raises(ValueError):
+        validate_storage_path("user-1/../user-2/secret.pdb", "user-1")
+    with pytest.raises(PermissionError):
+        validate_storage_path("user-2/proj-1/a.pdb", "user-1")
+
+
+def test_protein_upload_validation():
+    assert validate_protein_upload("target.pdb", "chemical/x-pdb", 1024, 10_000_000) == "pdb"
+    assert validate_protein_upload("target.mmcif", "text/plain", 1024, 10_000_000) == "mmcif"
+    with pytest.raises(ValueError):
+        validate_protein_upload("bad.exe", "application/octet-stream", 1024, 10_000_000)
+    with pytest.raises(ValueError):
+        validate_protein_upload("empty.pdb", "text/plain", 0, 10_000_000)
+
+
+def test_real_protein_analysis_pocket_docking_interactions_and_report():
+    assert SAMPLE_PDB.exists(), f"Sample PDB missing at {SAMPLE_PDB}"
+    raw_bytes = SAMPLE_PDB.read_bytes()
+
+    # 1. Protein structural validation & receptor PDBQT preparation
+    analysis = analyze_protein_structure(raw_bytes, "1RQF.pdb", "pdb")
+    assert analysis.selected_chain is not None
+    assert len(analysis.sequence) > 10
+    assert analysis.receptor_pdbqt_text is not None
+    assert "ATOM" in analysis.receptor_pdbqt_text
+
+    # 2. Binding-site detection from uploaded structure
+    sites = identify_binding_sites(raw_bytes, "pdb", analysis.selected_chain)
+    assert len(sites) >= 1
+    site = sites[0]
+    coverage = verify_search_box_covers_pocket(raw_bytes, "pdb", site)
+    assert coverage["covered_ratio"] > 0.0
+
+    # 3. Real RDKit + Meeko ligand preparation
+    ligand = validate_and_prepare_ligand("Benzamidine", smiles="NC(=N)c1ccccc1")
+    assert ligand.molecular_formula == "C7H8N2"
+    assert "ROOT" in ligand.pdbqt_text
+
+    # 4. Real AutoDock Vina execution
+    settings = get_settings()
+    dock_out = run_autodock_vina(
+        vina_bin_path=settings.vina_bin_path,
+        receptor_pdbqt=analysis.receptor_pdbqt_text,
+        ligand_pdbqt=ligand.pdbqt_text,
+        center_x=site["center_x"],
+        center_y=site["center_y"],
+        center_z=site["center_z"],
+        size_x=site["size_x"],
+        size_y=site["size_y"],
+        size_z=site["size_z"],
+        exhaustiveness=2,
+        num_modes=3,
+        seed=42,
+    )
+    assert len(dock_out.poses) >= 1
+    assert isinstance(dock_out.poses[0].docking_score, float)
+    assert "AutoDock Vina" in dock_out.software_version
+
+    # 5. Real protein-ligand interaction analysis
+    interactions = analyze_pose_interactions(
+        receptor_text=analysis.cleaned_pdb_text or raw_bytes.decode("utf-8"),
+        receptor_format="pdb",
+        pose_pdbqt=dock_out.poses[0].pose_pdbqt,
+        selected_chain=analysis.selected_chain,
+    )
+    assert "interaction_summary" in interactions
+    assert len(interactions["interacting_residues"]) >= 0
+
+    # 6. Real PDF report generation
+    pdf_bytes = generate_research_report_pdf(
+        project={"project_name": "Test Screen", "target_disease": "Test"},
+        protein={
+            "protein_name": analysis.protein_name,
+            "original_filename": "1RQF.pdb",
+            "structure_format": "pdb",
+            "selected_chain": analysis.selected_chain,
+            "validation_status": analysis.validation_status,
+        },
+        analysis={"quality_report": analysis.quality_report, "software_version": analysis.software_version},
+        binding_site=site,
+        ranked_candidates=[{
+            "ligand_name": ligand.ligand_name,
+            "molecular_formula": ligand.molecular_formula,
+            "molecular_weight": ligand.molecular_weight,
+            "best_docking_score": dock_out.poses[0].docking_score,
+            "hydrogen_bond_count": len(interactions["hydrogen_bonds"]),
+        }],
+        literature=[],
+    )
+    assert pdf_bytes.startswith(b"%PDF")
+
+
+import httpx
+
+
+def test_fastapi_health_and_auth_enforcement():
+    async def _check():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.get("/api/health")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == "ok"
+            assert body["vina_available"] is True
+            assert body["pymol_available"] is True
+            assert body["pymol_mcp_script_exists"] is True
+
+            # Unauthenticated access to protected project route must fail (401 or 503 if env not set)
+            unauth = await client.get("/api/projects")
+            assert unauth.status_code in {401, 503}
+
+    asyncio.run(_check())
+
+
+def test_pymol_mcp_tool_discovery():
+    settings = get_settings()
+
+    async def _discover():
+        params = StdioServerParameters(
+            command=settings.pymol_mcp_python,
+            args=[settings.pymol_mcp_script],
+        )
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                tools = await session.list_tools()
+                return [t.name for t in tools.tools]
+
+    tool_names = asyncio.run(_discover())
+    assert "parse_and_execute" in tool_names
