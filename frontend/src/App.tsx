@@ -85,10 +85,9 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false)
 
   useEffect(() => {
-    fetch('/api/health')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setHealth(d))
-      .catch(() => null)
+    apiFetch<HealthStatus>('/api/health')
+      .then(setHealth)
+      .catch(() => setHealth(null))
   }, [])
 
   useEffect(() => {
